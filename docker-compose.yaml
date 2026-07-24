@@ -1,0 +1,128 @@
+# NVIDIA Command Center — GPU fleet dashboard.
+#
+# Two ways to run this:
+#   1. Checked out directly — `make prod` builds the image from ./Dockerfile.
+#   2. From a registry     — set IMAGE=<registry>/nvidia-command-center:<tag>
+#                            in .env and compose pulls instead of building.
+#
+# Dev vs prod is a single flag in .env: COMPOSE_PROFILES=dev|prod. Never run
+# both at once — they claim the same DOMAIN on the shared caddy fabric and
+# caddy-docker-proxy will bind whichever container started last.
+#
+# Reverse proxy: services carrying caddy.* labels on the external `caddy`
+# network are auto-registered as virtual hosts by caddy-docker-proxy. The
+# published host port stays available regardless (bound to 127.0.0.1 by
+# default) so the dashboard also works on a box with no Caddy in front.
+#
+# Service naming: `nvidia-command-center` / `-dev` rather than something
+# generic like `app` — compose aliases the service name on every joined
+# network and the caddy fabric is host-wide, so generic names collide.
+
+services:
+  nvidia-command-center:
+    profiles: ["prod"]
+    image: ${IMAGE:-nvidia-command-center:local}
+    build:
+      context: .
+      args:
+        APP_UID: ${APP_UID:-10001}
+        APP_GID: ${APP_GID:-10001}
+    container_name: ${COMPOSE_PROJECT_NAME:-nvidia-command-center}
+    restart: unless-stopped
+    environment:
+      # Where server.py looks for its config (see the read-only mount below).
+      CONFIG: /app/config.json
+      # Mirrors server.port in config.json — used by the image healthcheck.
+      APP_PORT: ${APP_PORT:-8890}
+      TZ: ${TZ:-UTC}
+    ports:
+      # Default binds loopback only; set BIND_ADDRESS=0.0.0.0 to expose it
+      # directly, or leave it on 127.0.0.1 and let Caddy terminate TLS.
+      - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8890}:${APP_PORT:-8890}"
+    volumes:
+      - ${CONFIG_FILE:-./config.json}:/app/config.json:ro
+      # Read-only identity used for every node/switch poll. Must be root-owned
+      # or owned by APP_UID — openssh rejects anything else. See .env.example.
+      - ${SSH_KEY_FILE:?SSH_KEY_FILE must be set in .env}:/home/nvcc/.ssh/id_ed25519:ro
+      # Token-tracker store + ssh known_hosts. The only writable path.
+      - nvcc-data:/data
+    networks:
+      - caddy
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "${LOG_MAX_SIZE:-10m}"
+        max-file: "${LOG_MAX_FILE:-5}"
+    labels:
+      # Primary hostname plus an optional comma-separated alias list; each host
+      # becomes its own vhost with its own cert. `${VAR:+, $VAR}` expands to
+      # nothing when the alias list is unset.
+      caddy: ${DOMAIN:?DOMAIN must be set in .env}${DOMAIN_ALIASES:+, ${DOMAIN_ALIASES}}
+      caddy.reverse_proxy: "{{upstreams ${APP_PORT:-8890}}}"
+      caddy.encode: zstd gzip
+      # The dashboard polls /api/metrics on a short cadence; a slow node can
+      # stretch a response out past Caddy's stock timeouts.
+      caddy.reverse_proxy.transport: "http"
+      caddy.reverse_proxy.transport.read_timeout: "120s"
+      caddy.reverse_proxy.transport.write_timeout: "120s"
+      caddy.reverse_proxy.transport.keepalive: "5m"
+
+  # Dev variant — `make dev` (or `docker compose --profile dev watch` to sync
+  # source changes into the running container and restart on save).
+  nvidia-command-center-dev:
+    profiles: ["dev"]
+    image: ${COMPOSE_PROJECT_NAME:-nvidia-command-center}-dev
+    build:
+      context: .
+      args:
+        APP_UID: ${APP_UID:-10001}
+        APP_GID: ${APP_GID:-10001}
+    container_name: ${COMPOSE_PROJECT_NAME:-nvidia-command-center}-dev
+    restart: unless-stopped
+    environment:
+      CONFIG: /app/config.json
+      APP_PORT: ${APP_PORT:-8890}
+      TZ: ${TZ:-UTC}
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8890}:${APP_PORT:-8890}"
+    volumes:
+      # Live source mount — edit server.py on the host, `make restart` (or
+      # `make watch`) picks it up without a rebuild.
+      - ./server.py:/app/server.py:ro
+      - ${CONFIG_FILE:-./config.json}:/app/config.json:ro
+      - ${SSH_KEY_FILE:?SSH_KEY_FILE must be set in .env}:/home/nvcc/.ssh/id_ed25519:ro
+      - nvcc-data:/data
+    networks:
+      - caddy
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "${LOG_MAX_SIZE:-10m}"
+        max-file: "${LOG_MAX_FILE:-5}"
+    labels:
+      caddy: ${DOMAIN:?DOMAIN must be set in .env}${DOMAIN_ALIASES:+, ${DOMAIN_ALIASES}}
+      caddy.reverse_proxy: "{{upstreams ${APP_PORT:-8890}}}"
+      caddy.encode: zstd gzip
+      caddy.reverse_proxy.transport: "http"
+      caddy.reverse_proxy.transport.read_timeout: "120s"
+      caddy.reverse_proxy.transport.write_timeout: "120s"
+      caddy.reverse_proxy.transport.keepalive: "5m"
+    develop:
+      watch:
+        - action: sync+restart
+          path: ./server.py
+          target: /app/server.py
+        - action: sync+restart
+          path: ./config.json
+          target: /app/config.json
+
+networks:
+  # Shared host-wide fabric owned by caddy-docker-proxy. `make net` creates it
+  # if you are running this on a box that doesn't have it yet.
+  caddy:
+    name: caddy
+    external: true
+
+volumes:
+  nvcc-data:

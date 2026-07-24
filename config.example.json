@@ -1,0 +1,147 @@
+{
+  "_comment": "Copy to config.json and edit for YOUR hardware. JSON has no comment syntax, so every field is documented in README.md (Configuration section) and briefly in _help below. Any key starting with an underscore is ignored by the loader. Paths in this file are CONTAINER paths — see _help.container.",
+
+  "_help": {
+    "container": "This template is written for the Docker deployment. server.bind must stay 0.0.0.0 (the container's own loopback is not reachable from the host), server.port must match APP_PORT in .env, ssh.default_key points at the read-only key mounted by docker-compose.yaml, and the two /data paths land in the nvcc-data volume — the only writable path in the container. Running server.py outside Docker? Use ~/.ssh/id_ed25519 and data/token_usage.json instead.",
+    "server.title": "Text shown in the header and browser tab.",
+    "server.subtitle": "Small line under the title.",
+    "server.bind": "Interface to bind. Keep 0.0.0.0 inside a container; restrict exposure with BIND_ADDRESS in .env instead.",
+    "server.port": "HTTP port for the dashboard. Must match APP_PORT in .env.",
+    "server.browser_refresh_ms": "How often the browser re-polls /api/metrics, in milliseconds.",
+    "server.token_tracking": "Track cumulative tokens served per model (the 'Token Tracker' panel + /api/tokens). Reads the same /metrics counters already polled and banks the deltas across inference-server restarts. Set false to disable.",
+    "server.token_store": "Persistent token-usage JSON (banked totals + per-day buckets). Must live under /data so it survives container replacement.",
+    "ssh.default_key": "SSH private key used for any node/switch that does not set its own ssh_key. In the container this is the path SSH_KEY_FILE is mounted to.",
+    "ssh.connect_timeout": "Seconds to wait for an SSH connection before giving up.",
+    "ssh.options": "Extra '-o Key=Value' options applied to every ssh call. UserKnownHostsFile must be writable, hence /data.",
+    "defaults": "Fallback poll intervals and temperature thresholds for nodes/models that do not set their own.",
+    "nodes[].name": "Display name for the node (a DGX Spark, a 3090 box, any GPU host).",
+    "nodes[].host": "Hostname or IP reachable over SSH from inside the container.",
+    "nodes[].user": "SSH username.",
+    "nodes[].ssh_key": "Optional per-node key path (overrides ssh.default_key). Needs its own mount in docker-compose.yaml.",
+    "nodes[].port": "Optional SSH port (default 22).",
+    "nodes[].jump_host": "Optional bastion/jump host (SSH ProxyJump), for a node only reachable from another box.",
+    "nodes[].jump_user": "Optional username for the jump host.",
+    "nodes[].poll_interval": "Optional per-node SSH poll cadence in seconds.",
+    "nodes[].temp_warn": "Optional GPU temp (C) that turns the pill yellow.",
+    "nodes[].temp_hot": "Optional GPU temp (C) that turns the pill red.",
+    "nodes[].models[]": "One or more inference servers running ON this node. Add several to watch multiple model shapes on the same box.",
+    "models[]": "Fleet-wide model instances not tied to a single node. Same fields as node models, plus an optional 'group' header.",
+    "models[].label": "Display name for the model card.",
+    "models[].endpoint": "Base URL of the inference server (vLLM or llama.cpp). /metrics and /v1/models are appended.",
+    "models[].port": "Optional port label shown on the card.",
+    "models[].model": "Optional served alias to prefer when /v1/models lists several ids.",
+    "models[].gpus": "Optional human label, e.g. 'GPU 0-1' or 'Sparks 1-2 (TP=2)'.",
+    "models[].group": "Optional section header for fleet-wide instances.",
+    "switch": "OPTIONAL fabric-switch panel (MikroTik / RouterOS over SSH). Delete the whole block to hide the panel.",
+    "switch.host": "Hostname or IP of the switch, reachable over SSH.",
+    "switch.user": "RouterOS SSH username.",
+    "switch.ports": "Fabric interfaces to show throughput for. Omit or [] to auto-detect running interfaces."
+  },
+
+  "server": {
+    "title": "NVIDIA Command Center",
+    "subtitle": "GPU fleet - GPU / CPU / mem / temp / power + per-model decode, prefill, TTFT",
+    "bind": "0.0.0.0",
+    "port": 8890,
+    "browser_refresh_ms": 2500,
+    "token_tracking": true,
+    "token_store": "/data/token_usage.json"
+  },
+
+  "ssh": {
+    "default_key": "/home/nvcc/.ssh/id_ed25519",
+    "connect_timeout": 8,
+    "options": {
+      "IdentitiesOnly": "yes",
+      "BatchMode": "yes",
+      "StrictHostKeyChecking": "accept-new",
+      "UserKnownHostsFile": "/data/known_hosts"
+    }
+  },
+
+  "defaults": {
+    "poll_interval": 6.0,
+    "model_poll_interval": 6.0,
+    "temp_warn": 70,
+    "temp_hot": 84
+  },
+
+  "switch": {
+    "name": "RoCE Fabric Switch",
+    "badge": "RoCE FABRIC",
+    "host": "switch.example.local",
+    "user": "admin",
+    "port": 22,
+    "poll_interval": 8.0,
+    "temp_warn": 55,
+    "temp_hot": 70,
+    "ports": ["qsfp28-1-1", "qsfp28-1-2", "qsfp28-1-3", "qsfp28-1-4"]
+  },
+
+  "nodes": [
+    {
+      "name": "spark1",
+      "host": "spark1.example.local",
+      "user": "youruser",
+      "models": [
+        {
+          "label": "my-model-7b",
+          "endpoint": "http://spark1.example.local:8000",
+          "port": 8000,
+          "model": "my-model-7b",
+          "gpus": "GPU 0"
+        },
+        {
+          "label": "my-model-3b (second shape on the same box)",
+          "endpoint": "http://spark1.example.local:8001",
+          "port": 8001,
+          "gpus": "GPU 0"
+        }
+      ]
+    },
+    {
+      "name": "gpu-box",
+      "host": "gpu-box.example.local",
+      "user": "youruser",
+      "port": 22,
+      "poll_interval": 6.0,
+      "temp_warn": 70,
+      "temp_hot": 84,
+      "models": [
+        {
+          "label": "my-model-70b",
+          "endpoint": "http://gpu-box.example.local:8010",
+          "port": 8010,
+          "gpus": "GPU 0-3"
+        }
+      ]
+    },
+    {
+      "name": "spark2",
+      "host": "spark2.internal",
+      "user": "youruser",
+      "jump_host": "bastion.example.local",
+      "jump_user": "youruser",
+      "models": []
+    }
+  ],
+
+  "models": [
+    {
+      "group": "Big model - two instances across the fleet",
+      "label": "Instance A (Sparks 1-2 - TP=2)",
+      "endpoint": "http://spark1.example.local:8100",
+      "port": 8100,
+      "model": "my-big-model",
+      "gpus": "Sparks 1-2 (TP=2)"
+    },
+    {
+      "group": "Big model - two instances across the fleet",
+      "label": "Instance B (Sparks 3-4 - TP=2)",
+      "endpoint": "http://spark3.example.local:8100",
+      "port": 8100,
+      "model": "my-big-model",
+      "gpus": "Sparks 3-4 (TP=2)"
+    }
+  ]
+}
