@@ -42,8 +42,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULTS = {
     "server": {
-        "title": "Sparky Command Center",
-        "subtitle": "DGX Spark fleet + GPU boxes - GPU / CPU / mem / temp / power + per-model decode, prefill, TTFT",
+        "title": "NVIDIA Command Center",
+        "subtitle": "GPU fleet - GPU / CPU / mem / temp / power + per-model decode, prefill, TTFT",
         "bind": "0.0.0.0",
         "port": 8890,
         "browser_refresh_ms": 2500,
@@ -866,7 +866,7 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Sparky Command Center</title>
+<title>NVIDIA Command Center</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
   :root{
@@ -1012,7 +1012,7 @@ PAGE = r"""<!DOCTYPE html>
 <body>
 <header>
   <div>
-    <h1 id="title">⚡ Sparky Command Center</h1>
+    <h1 id="title">⚡ NVIDIA Command Center</h1>
     <div style="font-size:12px;color:var(--dim);margin-top:4px;letter-spacing:0.08em">
       <span class="pulse" id="pulse"></span><span id="subtitle">read-only</span>
     </div>
