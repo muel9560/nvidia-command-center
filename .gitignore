@@ -216,3 +216,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- nvidia-command-center: local runtime config & state --------------------
+# The templates (.env.example, config.example.json) are committed; the real
+# files are not. .env holds secrets, config.json holds fleet hostnames, SSH
+# usernames and key paths.
+.env
+.env.*
+!.env.example
+config.json
+data/
+
+# Local compose tweaks that shouldn't ship with the repo
+docker-compose.override.yaml
+docker-compose.override.yml
