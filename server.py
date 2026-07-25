@@ -226,9 +226,14 @@ _NODE_REMOTE = (
     'utilization.gpu,memory.used,memory.total,fan.speed,clocks.gr,clocks.mem '
     '--format=csv,noheader,nounits 2>/dev/null; '
     'echo PIPECPU; '
+    # acpitz is only read when no dedicated CPU sensor exists. On x86 it is
+    # usually a vague chassis sensor and sorts before coretemp/k10temp, which
+    # would make it win cpu_temp. DGX Sparks expose nothing else.
+    'p=""; a=""; '
     'for h in /sys/class/hwmon/hwmon*; do n=$(cat "$h/name" 2>/dev/null); '
-    'case "$n" in k10temp|coretemp|cpu_thermal|zenpower|nct6*) '
-    'cat "$h"/temp*_input 2>/dev/null;; esac; done; '
+    'case "$n" in k10temp|coretemp|cpu_thermal|zenpower|nct6*) p="$p $h";; '
+    'acpitz) a="$a $h";; esac; done; '
+    'for h in ${p:-$a}; do cat "$h"/temp*_input 2>/dev/null; done; '
     'echo PIPEMEM; '
     'free -m | awk "/^Mem:/{print \\$2, \\$3}"'
 )

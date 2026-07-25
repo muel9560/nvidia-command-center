@@ -27,7 +27,7 @@
 
 set -eu
 
-PAYLOAD='nvidia-smi --query-gpu=index,name,temperature.gpu,power.draw,power.limit,utilization.gpu,memory.used,memory.total,fan.speed,clocks.gr,clocks.mem --format=csv,noheader,nounits 2>/dev/null; echo PIPECPU; for h in /sys/class/hwmon/hwmon*; do n=$(cat "$h/name" 2>/dev/null); case "$n" in k10temp|coretemp|cpu_thermal|zenpower|nct6*) cat "$h"/temp*_input 2>/dev/null;; esac; done; echo PIPEMEM; free -m | awk "/^Mem:/{print \$2, \$3}"'
+PAYLOAD='nvidia-smi --query-gpu=index,name,temperature.gpu,power.draw,power.limit,utilization.gpu,memory.used,memory.total,fan.speed,clocks.gr,clocks.mem --format=csv,noheader,nounits 2>/dev/null; echo PIPECPU; p=""; a=""; for h in /sys/class/hwmon/hwmon*; do n=$(cat "$h/name" 2>/dev/null); case "$n" in k10temp|coretemp|cpu_thermal|zenpower|nct6*) p="$p $h";; acpitz) a="$a $h";; esac; done; for h in ${p:-$a}; do cat "$h"/temp*_input 2>/dev/null; done; echo PIPEMEM; free -m | awk "/^Mem:/{print \$2, \$3}"'
 
 log() {
     logger -t nvcc-node-agent -p authpriv.notice "$*" 2>/dev/null || true
