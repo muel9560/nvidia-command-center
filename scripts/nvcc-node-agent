@@ -1,0 +1,58 @@
+#!/bin/sh
+# nvcc-node-agent -- forced command for the nvidia-command-center poller.
+#
+# Installed on each monitored GPU node at /usr/local/bin/nvcc-node-agent and
+# referenced from ~nvcc/.ssh/authorized_keys:
+#
+#   restrict,command="/usr/local/bin/nvcc-node-agent",from="172.16.1.10" ssh-ed25519 AAAA... nvcc-dashboard
+#
+# sshd stashes whatever the client asked to run in SSH_ORIGINAL_COMMAND and
+# executes THIS script instead. So the account cannot run arbitrary commands,
+# cannot get a shell, and cannot open a pty -- regardless of what the client
+# sends.
+#
+# The client's string is never evaluated. It is only ever compared, byte for
+# byte, against PAYLOAD below. On a match we run our OWN copy of the constant.
+# A mismatch is logged and refused. That keeps the attack surface at "can the
+# dashboard's exact read-only query run, yes or no".
+#
+# Everything the payload does is read-only and unprivileged: nvidia-smi
+# --query-gpu, hwmon temperature files under /sys, and free(1). None of it
+# needs root, and the account is deliberately kept out of sudo/wheel/docker.
+#
+# PAYLOAD must stay byte-identical to _NODE_REMOTE in server.py. `make
+# verify-agent` checks that, and provision-node.sh refuses to install a
+# mismatched agent. If upstream changes the query, polling fails closed with a
+# clear message in the node's authpriv log rather than silently returning junk.
+
+set -eu
+
+PAYLOAD='nvidia-smi --query-gpu=index,name,temperature.gpu,power.draw,power.limit,utilization.gpu,memory.used,memory.total,fan.speed,clocks.gr,clocks.mem --format=csv,noheader,nounits 2>/dev/null; echo PIPECPU; for h in /sys/class/hwmon/hwmon*; do n=$(cat "$h/name" 2>/dev/null); case "$n" in k10temp|coretemp|cpu_thermal|zenpower|nct6*) cat "$h"/temp*_input 2>/dev/null;; esac; done; echo PIPEMEM; free -m | awk "/^Mem:/{print \$2, \$3}"'
+
+log() {
+    logger -t nvcc-node-agent -p authpriv.notice "$*" 2>/dev/null || true
+}
+
+# Local invocation (no SSH_ORIGINAL_COMMAND, args present) -- used by the
+# drift check and by provision-node.sh's verification step.
+case "${1-}" in
+    --print-payload) printf '%s' "$PAYLOAD"; exit 0 ;;
+    --selftest)      exec /bin/sh -c "$PAYLOAD" ;;
+esac
+
+if [ -z "${SSH_ORIGINAL_COMMAND-}" ]; then
+    log "denied: interactive login attempt from ${SSH_CLIENT-unknown}"
+    echo "nvcc-node-agent: this account is restricted to the dashboard metrics query." >&2
+    exit 1
+fi
+
+if [ "$SSH_ORIGINAL_COMMAND" != "$PAYLOAD" ]; then
+    # Log a bounded prefix only -- the rejected string is untrusted and
+    # unbounded, and we don't want it flooding the node's auth log.
+    log "denied: unexpected command from ${SSH_CLIENT-unknown}: $(printf '%.120s' "$SSH_ORIGINAL_COMMAND")"
+    echo "nvcc-node-agent: command not permitted." >&2
+    exit 1
+fi
+
+# Matched. Run our own constant, never the client's string.
+exec /bin/sh -c "$PAYLOAD"

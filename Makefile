@@ -9,7 +9,7 @@ DEV_SVC := nvidia-command-center-dev
 # Read a key out of .env without sourcing the whole file.
 envval = $$(grep -E '^$(1)=' .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')
 
-.PHONY: help init net prod dev watch down logs restart build rebuild ps shell health push clean
+.PHONY: help init net prod dev watch down logs restart build rebuild ps shell health push clean verify-agent provision-node
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*##"; printf "\nUsage: make <target>\n\nTargets:\n"} \
@@ -94,3 +94,24 @@ push: ## Build, tag and push to IMAGE_REGISTRY (set it in .env first)
 # Only touches this project's volumes; the shared caddy network is left alone.
 clean: ## Stop everything and remove the project's volumes (token history!)
 	$(COMPOSE) --profile dev --profile prod down -v --remove-orphans
+
+# The node agent only permits ONE exact command string. If server.py's
+# _NODE_REMOTE ever changes and the agent doesn't, every node fails closed.
+# Run this after pulling an upstream server.py.
+verify-agent: ## Check the node agent's payload still matches server.py
+	@python3 -c "import importlib.util,subprocess,sys; \
+	  s=importlib.util.spec_from_file_location('srv','server.py'); \
+	  m=importlib.util.module_from_spec(s); s.loader.exec_module(m); \
+	  got=subprocess.run(['sh','scripts/nvcc-node-agent','--print-payload'],capture_output=True,text=True,check=True).stdout; \
+	  ok = got == m._NODE_REMOTE; \
+	  print(('ok  ' if ok else '!!  ')+('payload matches server.py' if ok else 'PAYLOAD DRIFT -- update scripts/nvcc-node-agent')); \
+	  sys.exit(0 if ok else 1)"
+
+# Thin wrapper so the common case is one line. HOST and PUBKEY are required;
+# FROM defaults to nothing (no source restriction) -- set it.
+#   make provision-node HOST=gpu01.example.net PUBKEY=~/.ssh/nvcc.pub FROM=172.16.1.10
+provision-node: verify-agent ## Provision the restricted nvcc account on HOST
+	@test -n "$(HOST)" || { echo "!! set HOST=<node>"; exit 1; }
+	@test -n "$(PUBKEY)" || { echo "!! set PUBKEY=<path to .pub>"; exit 1; }
+	./scripts/provision-node.sh --pubkey "$(PUBKEY)" --host "$(HOST)" \
+		$(if $(ADMIN),--admin "$(ADMIN)",) $(if $(FROM),--from "$(FROM)",)
