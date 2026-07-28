@@ -47,9 +47,9 @@ DEFAULTS = {
         "bind": "0.0.0.0",
         "port": 8890,
         "browser_refresh_ms": 2500,
-        # Cumulative token-served tracker. vLLM/llama.cpp expose prompt/generation
-        # token counters that RESET on server restart; when enabled we bank the
-        # deltas into token_store so a restart never zeroes the running history.
+        # Cumulative token-served tracker. vLLM/llama.cpp/LiteLLM expose prompt and
+        # generation token counters that RESET on server restart; when enabled we
+        # bank the deltas into token_store so a restart never zeroes the history.
         # Works for every configured model with no extra config. Set false to skip.
         "token_tracking": True,
         "token_store": "data/token_usage.json",
@@ -431,7 +431,7 @@ def poll_switch(sw):
 
 
 # ----------------------------------------------------------------------------
-# Per-model inference-server poller (vLLM + llama.cpp Prometheus /metrics)
+# Per-model inference-server poller (vLLM, llama.cpp, LiteLLM Prometheus /metrics)
 # ----------------------------------------------------------------------------
 # Previous counter snapshots per model key -> (ts, prompt_tokens, gen_tokens,
 # ttft_sum, ttft_count) so we can compute decode/prefill tok/s as a RATE.
@@ -465,6 +465,54 @@ def _prom_parse(text):
         if v is not None:
             out[m.group(1)] = v
     return out
+
+
+_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
+
+
+def _prom_parse_labeled(text):
+    """Parse Prometheus exposition text KEEPING labels.
+    Returns {metric_name: [(labels_dict, value), ...]}.
+
+    _prom_parse collapses labels and lets the last value win, which is correct for
+    a single-engine server that emits each metric once. A proxy emits one series
+    per (model, api key, user, team, ...) combination, so those have to stay apart
+    long enough to be summed per model."""
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*\})?\s+([-+0-9.eE]+|NaN|\+Inf|-Inf)\s*$", line)
+        if not m:
+            continue
+        v = _num(m.group(3))
+        if v is None:
+            continue
+        labels = dict(_LABEL_RE.findall(m.group(2) or ""))
+        out.setdefault(m.group(1), []).append((labels, v))
+    return out
+
+
+def _sum_series(series, name, model=None):
+    """Sum every series of `name`, keeping only those whose `model` label matches
+    when `model` is given. Returns None when the metric is absent entirely, so a
+    caller can tell "never observed" apart from a real zero.
+
+    prometheus_client suffixes Counters with _total; try that first."""
+    rows = series.get(name + "_total")
+    if rows is None:
+        rows = series.get(name)
+    if rows is None:
+        return None
+    hit = False
+    total = 0.0
+    for labels, v in rows:
+        if model is not None and labels.get("model") != model:
+            continue
+        total += v
+        hit = True
+    return total if hit else None
 
 
 def _model_id(endpoint, prefer=None, timeout=6):
@@ -611,7 +659,7 @@ def tokens_snapshot():
 
 def poll_model(m):
     """Scrape one model server's /metrics + /v1/models. Computes decode/prefill
-    tok/s as deltas between polls. Handles both vLLM and llama.cpp metric names."""
+    tok/s as deltas between polls. Handles vLLM, llama.cpp and LiteLLM metrics."""
     res = {
         "key": m["key"], "node": m["node"], "label": m["label"],
         "port": m["port"], "gpus": m.get("gpus"),
@@ -629,6 +677,7 @@ def poll_model(m):
 
     is_vllm = any(k.startswith("vllm:") for k in p)
     is_llama = any(k.startswith("llamacpp:") for k in p)
+    is_litellm = any(k.startswith("litellm_") for k in p)
 
     prompt_tok = gen_tok = ttft_sum = ttft_cnt = None
 
@@ -662,6 +711,21 @@ def poll_model(m):
             res["decode_tps"] = round(inst_pred, 1)
         if inst_proc is not None:
             res["prefill_tps"] = round(inst_proc, 1)
+    elif is_litellm:
+        # A LiteLLM proxy in front of one or more engines. Counters are labelled
+        # per (model, key, user, team, ...), so sum them per served model - `model`
+        # in the config selects which; omit it to aggregate the whole proxy.
+        res["engine"] = "LiteLLM"
+        lp = _prom_parse_labeled(body)
+        want = m.get("model")
+        prompt_tok = _sum_series(lp, "litellm_input_tokens_metric", want)
+        gen_tok = _sum_series(lp, "litellm_output_tokens_metric", want)
+        ttft_sum = _sum_series(lp, "litellm_llm_api_time_to_first_token_metric_sum", want)
+        ttft_cnt = _sum_series(lp, "litellm_llm_api_time_to_first_token_metric_count", want)
+        # kv_pct stays None: cache occupancy lives inside the engine, and the proxy
+        # never sees it. running/waiting stay None too - litellm_in_flight_requests
+        # is proxy-wide, not per-model, and counts our own scrape, so it never
+        # reads below 1.
     else:
         res["err"] = "unknown /metrics format"
         return res
@@ -696,12 +760,17 @@ def poll_model(m):
     if res["prefill_tps"] is None:
         res["prefill_tps"] = 0.0
 
-    # cumulative TTFT avg as a fallback when no window data yet (vLLM only)
+    # cumulative TTFT avg as a fallback when no window data yet (vLLM, LiteLLM)
     if res["ttft_ms"] is None and ttft_sum is not None and ttft_cnt and ttft_cnt > 0:
         res["ttft_ms"] = round(ttft_sum / ttft_cnt * 1000.0, 1)
 
-    mid = _model_id(m["endpoint"], prefer=m.get("model"), timeout=6)
-    res["model"] = mid or m["label"]
+    if is_litellm:
+        # LiteLLM gates /v1/models behind the master key, and we already know the
+        # served name from the metric label - don't spend a request on a 401.
+        res["model"] = m.get("model") or m["label"]
+    else:
+        mid = _model_id(m["endpoint"], prefer=m.get("model"), timeout=6)
+        res["model"] = mid or m["label"]
     return res
 
 

@@ -27,11 +27,12 @@
     "nodes[].models[]": "One or more inference servers running ON this node. Add several to watch multiple model shapes on the same box.",
     "models[]": "Fleet-wide model instances not tied to a single node. Same fields as node models, plus an optional 'group' header.",
     "models[].label": "Display name for the model card.",
-    "models[].endpoint": "Base URL of the inference server (vLLM or llama.cpp). /metrics and /v1/models are appended.",
+    "models[].endpoint": "Base URL of the inference server. Recognized engines: vLLM, llama.cpp, and a LiteLLM proxy. /metrics is appended (and /v1/models for vLLM and llama.cpp).",
     "models[].port": "Optional port label shown on the card.",
-    "models[].model": "Optional served alias to prefer when /v1/models lists several ids.",
+    "models[].model": "Served alias. For vLLM/llama.cpp, the id to prefer when /v1/models lists several. For a LiteLLM endpoint it picks which model's counters to total - omit it to aggregate every model behind the proxy into one card.",
     "models[].gpus": "Optional human label, e.g. 'GPU 0-1' or 'Sparks 1-2 (TP=2)'.",
     "models[].group": "Optional section header for fleet-wide instances.",
+    "models[]_litellm": "A LiteLLM endpoint needs no extra field - it is detected from its litellm_* metrics. Turn it on at the proxy with 'callbacks: [\"prometheus\"]' under litellm_settings; success_callback mounts /metrics without recording anything. kv cache %, running and waiting stay blank (a proxy cannot see inside the engine), and TTFT is only recorded for streamed requests.",
     "switch": "OPTIONAL fabric-switch panel (MikroTik / RouterOS over SSH). Delete the whole block to hide the panel.",
     "switch.host": "Hostname or IP of the switch, reachable over SSH.",
     "switch.user": "RouterOS SSH username.",
@@ -142,6 +143,13 @@
       "port": 8100,
       "model": "my-big-model",
       "gpus": "Sparks 3-4 (TP=2)"
+    },
+    {
+      "group": "Behind a LiteLLM proxy",
+      "label": "my-model-8b (via LiteLLM)",
+      "endpoint": "http://litellm.example.local:4000",
+      "port": 4000,
+      "model": "my-model-8b"
     }
   ]
 }
