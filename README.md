@@ -118,6 +118,36 @@ documents every field in full. The container-specific differences:
 | `server.token_store` | `/data/token_usage.json` | Survives container replacement |
 | `ssh.options.UserKnownHostsFile` | `/data/known_hosts` | Needs a writable path |
 
+### Model endpoints behind a LiteLLM proxy
+
+Besides vLLM and llama.cpp, a model entry can point at a LiteLLM proxy — useful
+when one proxy already fronts every engine on the fleet, or when the engine
+itself exposes no metrics (Ollama has no `/metrics` at all). Enable it on the
+proxy side:
+
+```yaml
+litellm_settings:
+  callbacks: ["prometheus"]
+```
+
+It has to be `callbacks`. Putting `prometheus` in `success_callback` mounts
+`/metrics` but never instantiates the logger, so the endpoint comes up serving
+nothing but `litellm_in_flight_requests`.
+
+Then point a model at the proxy and name the served model:
+
+```json
+{ "label": "qwen3-vl:8b", "endpoint": "http://litellm.example.local:4000",
+  "port": 4000, "model": "qwen3-vl:8b" }
+```
+
+Omit `model` to total every model behind the proxy into a single card.
+
+Two limits worth knowing before you read the card: kv cache %, running and
+waiting stay blank, because a proxy cannot see inside the engine — and TTFT is
+only recorded for **streamed** requests, so a fleet that only makes blocking
+calls will show tok/s but no TTFT.
+
 ## License
 
 [MIT](LICENSE)
