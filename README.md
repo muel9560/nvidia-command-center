@@ -148,6 +148,37 @@ waiting stay blank, because a proxy cannot see inside the engine — and TTFT is
 only recorded for **streamed** requests, so a fleet that only makes blocking
 calls will show tok/s but no TTFT.
 
+### Exporting to Prometheus / InfluxDB
+
+`/metrics` serves the dashboard's own numbers in Prometheus exposition format,
+for a scraper to pull into long-term storage. Nothing is pushed: the app never
+holds a database credential, never buffers on failure, and a storage outage
+cannot affect the dashboard. `examples/telegraf.conf` is a working config.
+
+| Setting | Where | Default |
+| --- | --- | --- |
+| `server.metrics_export` | `config.json` | `true` |
+| `server.metrics_cpu_sensors` | `config.json` | `false` — one series per hwmon sensor, 7 on a DGX Spark |
+| `METRICS_ALLOW_FROM` | `.env` | `private_ranges` — who may reach `/metrics` through Caddy |
+
+Everything is `nvcc_`-prefixed and uses base units (`_celsius`, `_watts`,
+`_bytes`, `_hertz`, `_seconds`, `_ratio`). **A reading of `[N/A]` emits no
+sample at all** rather than a zero — so a GB10, which reports no power limit,
+VRAM figures or fan speed, produces 4 GPU series where a discrete card produces
+9. Grafana shows a gap; it does not show a GPU running at 0 W.
+
+Two token counters, answering different questions:
+
+- `nvcc_model_tokens_total` resets when the dashboard restarts. Ordinary counter
+  semantics — use it for `rate()`.
+- `nvcc_model_tokens_lifetime_total` comes from the banked store and survives
+  restarts of both the dashboard and the inference server. Use it for totals. It
+  carries no `engine` label, so moving a model between engines doesn't split it.
+
+Caveat: series are emitted per **configured model card**, so a model that has no
+card does not trend. If you also run an unfiltered "all models" card, do not sum
+across the `model` label — the aggregate and the per-model cards overlap.
+
 ## License
 
 [MIT](LICENSE)

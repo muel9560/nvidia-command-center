@@ -53,6 +53,14 @@ DEFAULTS = {
         # Works for every configured model with no extra config. Set false to skip.
         "token_tracking": True,
         "token_store": "data/token_usage.json",
+        # Prometheus exposition on /metrics for a scraper (Telegraf, Prometheus,
+        # Grafana Alloy) to pull into long-term storage. Read-only like the rest
+        # of the app - nothing is pushed anywhere.
+        "metrics_export": True,
+        # One series per hwmon sensor per node, on top of the headline cpu_temp.
+        # Off by default: a DGX Spark exposes seven, which would outnumber every
+        # other series that node produces.
+        "metrics_cpu_sensors": False,
     },
     "ssh": {
         "default_key": "~/.ssh/id_ed25519",
@@ -495,9 +503,16 @@ def _prom_parse_labeled(text):
 
 
 def _sum_series(series, name, model=None):
-    """Sum every series of `name`, keeping only those whose `model` label matches
-    when `model` is given. Returns None when the metric is absent entirely, so a
-    caller can tell "never observed" apart from a real zero.
+    """Sum every series of `name`, keeping only those matching `model` when it is
+    given. Returns None when nothing matched, so a caller can tell "never
+    observed" apart from a real zero.
+
+    A proxy labels a counter with BOTH the backend model and the name the caller
+    asked for, and they are not always the same string - LiteLLM routes the alias
+    "qwen2.5-vl:7b" to the backend "qwen2.5vl:7b" and labels model= with the
+    latter. Matching either means a config can name a model whichever way its
+    author thinks of it. Note the two are different questions: the backend name
+    collapses every alias into one series, the requested name keeps them apart.
 
     prometheus_client suffixes Counters with _total; try that first."""
     rows = series.get(name + "_total")
@@ -508,7 +523,8 @@ def _sum_series(series, name, model=None):
     hit = False
     total = 0.0
     for labels, v in rows:
-        if model is not None and labels.get("model") != model:
+        if model is not None and model not in (labels.get("model"),
+                                               labels.get("requested_model")):
             continue
         total += v
         hit = True
@@ -657,6 +673,53 @@ def tokens_snapshot():
     }
 
 
+# Tokens counted since THIS process started. The banked store in _tokens survives
+# restarts on purpose, which makes it the wrong series to hand a rate() query -
+# a counter that never resets hides the restart instead of marking it. So keep a
+# plain in-memory counter alongside it, exported as nvcc_model_tokens_total, and
+# let the persistent one be nvcc_model_tokens_lifetime_total. Lives independently
+# of token_tracking: the exporter should work with the JSON store turned off.
+_session_tokens = {}   # model key -> {input, output, last_input, last_output}
+_session_lock = threading.Lock()
+
+
+def _count_session_tokens(m, prompt_tok, gen_tok):
+    """Accumulate this process's own view of tokens served. Same reset rule as
+    the banked store: a counter that went backwards means the inference server
+    restarted, so the new reading IS the delta."""
+    with _session_lock:
+        rec = _session_tokens.setdefault(m["key"], {})
+        # Whether we had already seen this model answer BEFORE this poll. It
+        # decides what a first-ever counter value means, below.
+        polled_before = rec.get("polled", False)
+        rec["polled"] = True
+        for cur, f_tot, f_last in ((prompt_tok, "input", "last_input"),
+                                   (gen_tok, "output", "last_output")):
+            if cur is None:
+                continue
+            last = rec.get(f_last)
+            if last is not None:
+                delta = cur - last if cur >= last else cur
+            elif polled_before:
+                # We have been watching this model and the counter did not exist
+                # until now - a proxy only creates a series once a model is first
+                # called, so it started at zero and all of it is ours to count.
+                delta = cur
+            else:
+                # First poll of our life. Whatever the counter already held was
+                # served before we started watching, so it is not ours.
+                delta = 0.0
+            rec[f_tot] = rec.get(f_tot, 0.0) + delta
+            rec[f_last] = cur
+
+
+def session_tokens_for(key):
+    """Copy of one model's session counters, or None if it has never reported."""
+    with _session_lock:
+        rec = _session_tokens.get(key)
+        return dict(rec) if rec else None
+
+
 def poll_model(m):
     """Scrape one model server's /metrics + /v1/models. Computes decode/prefill
     tok/s as deltas between polls. Handles vLLM, llama.cpp and LiteLLM metrics."""
@@ -735,6 +798,7 @@ def poll_model(m):
     # bank cumulative token counters into the persistent tracker (survives the
     # inference server restarting, which zeroes these counters)
     bank_tokens(m, prompt_tok, gen_tok)
+    _count_session_tokens(m, prompt_tok, gen_tok)
 
     # rate computation from the delta vs the previous poll
     prev = _model_prev.get(m["key"])
@@ -903,6 +967,190 @@ def snapshot():
 
 
 # ----------------------------------------------------------------------------
+# Prometheus exporter (/metrics)
+# ----------------------------------------------------------------------------
+# Same read-only contract as the rest of the file: this renders whatever is
+# already in STATE, scrapes nothing of its own, and holds no connection to
+# anything downstream. Shipping the numbers to Influx/Prometheus is the
+# scraper's job, which keeps retries, buffering and credentials out of here.
+#
+# Conventions: base units only (celsius, watts, bytes, hertz, seconds, ratio),
+# and a reading of None emits NO sample rather than a zero - a DGX Spark reports
+# [N/A] for five of the nine GPU fields, and exporting those as 0 would invent a
+# 0 W power limit and a GPU that never spins its fan.
+MB = 1024 * 1024
+
+
+def _esc(v):
+    """Escape a Prometheus label value."""
+    return (str(v).replace("\\", r"\\").replace('"', r"\"").replace("\n", r"\n"))
+
+
+def _fmt(v):
+    """Render a number for the exposition format without scientific notation at
+    the sizes we deal in, and without a trailing .0 on whole numbers.
+
+    %.15g rather than repr(): repr gives the shortest round-tripping form, which
+    for 3629.1/1000 is the honest but unreadable 3.6290999999999998. 15 digits
+    keeps sub-second precision on unix timestamps and stays clear of the
+    exponent form until 1e15, well past any byte count we emit."""
+    f = float(v)
+    return str(int(f)) if f.is_integer() and abs(f) < 1e15 else "%.15g" % f
+
+
+class _Exposition:
+    """Collects samples grouped by family so each HELP/TYPE is emitted once."""
+
+    def __init__(self):
+        self._order = []
+        self._meta = {}
+        self._samples = {}
+
+    def family(self, metric, mtype, help_text):
+        if metric not in self._samples:
+            self._order.append(metric)
+            self._meta[metric] = (mtype, help_text)
+            self._samples[metric] = []
+        return metric
+
+    # `metric`/`value` rather than `name`/`v`: "name" is itself a label we emit
+    # (the GPU model), and it would collide with **labels.
+    def add(self, metric, value, **labels):
+        """No-op when value is None - see the note about [N/A] readings above."""
+        if value is None:
+            return
+        pairs = ",".join('%s="%s"' % (k, _esc(v)) for k, v in sorted(labels.items())
+                         if v is not None)
+        self._samples[metric].append(
+            "%s{%s} %s" % (metric, pairs, _fmt(value)) if pairs
+            else "%s %s" % (metric, _fmt(value)))
+
+    def render(self):
+        out = []
+        for name in self._order:
+            rows = self._samples[name]
+            if not rows:
+                continue          # a family nothing reported is left out entirely
+            mtype, help_text = self._meta[name]
+            out.append("# HELP %s %s" % (name, help_text))
+            out.append("# TYPE %s %s" % (name, mtype))
+            out.extend(rows)
+        return "\n".join(out) + "\n"
+
+
+def render_exposition(cpu_sensors=False):
+    """Build the /metrics body from the current STATE.
+
+    cpu_sensors adds one series per hwmon reading per node. Off by default: dgx01
+    alone exposes seven, which would be more than half of that node's series, and
+    nvcc_cpu_temp_celsius already carries the first of them."""
+    e = _Exposition()
+    with _lock:
+        nodes = [dict(v) for v in STATE["nodes"].values()]
+        models = [dict(v) for v in STATE["models"].values()]
+
+    e.family("nvcc_up", "gauge", "Dashboard is running and rendering metrics.")
+    e.family("nvcc_nodes_total", "gauge", "Configured nodes.")
+    e.family("nvcc_gpus_total", "gauge", "GPUs seen across all reachable nodes.")
+    e.family("nvcc_models_total", "gauge", "Configured model endpoints.")
+    e.add("nvcc_up", 1)
+    e.add("nvcc_nodes_total", len(nodes))
+    e.add("nvcc_gpus_total", sum(len(n.get("gpus") or []) for n in nodes))
+    e.add("nvcc_models_total", len(models))
+
+    e.family("nvcc_node_up", "gauge", "Node answered its last SSH poll.")
+    e.family("nvcc_node_scrape_timestamp_seconds", "gauge",
+             "Unix time of the last completed node poll.")
+    e.family("nvcc_cpu_temp_celsius", "gauge", "Headline CPU temperature.")
+    e.family("nvcc_memory_used_bytes", "gauge", "System memory in use.")
+    e.family("nvcc_memory_total_bytes", "gauge", "Total system memory.")
+    if cpu_sensors:
+        e.family("nvcc_cpu_sensor_temp_celsius", "gauge",
+                 "Individual CPU thermal sensor readings.")
+
+    e.family("nvcc_gpu_temp_celsius", "gauge", "GPU core temperature.")
+    e.family("nvcc_gpu_power_watts", "gauge", "GPU power draw.")
+    e.family("nvcc_gpu_power_limit_watts", "gauge", "GPU power cap.")
+    e.family("nvcc_gpu_utilization_ratio", "gauge", "GPU utilization, 0-1.")
+    e.family("nvcc_gpu_memory_used_bytes", "gauge", "GPU memory in use.")
+    e.family("nvcc_gpu_memory_total_bytes", "gauge", "Total GPU memory.")
+    e.family("nvcc_gpu_fan_ratio", "gauge", "GPU fan speed, 0-1.")
+    e.family("nvcc_gpu_clock_hertz", "gauge", "GPU clock frequency.")
+
+    for n in nodes:
+        node = n.get("name") or n.get("key")
+        e.add("nvcc_node_up", 1 if n.get("reachable") else 0, node=node)
+        e.add("nvcc_node_scrape_timestamp_seconds", n.get("ts"), node=node)
+        e.add("nvcc_cpu_temp_celsius", n.get("cpu_temp"), node=node)
+        for field, metric in (("mem_used_mb", "nvcc_memory_used_bytes"),
+                              ("mem_total_mb", "nvcc_memory_total_bytes")):
+            mb = n.get(field)
+            e.add(metric, None if mb is None else mb * MB, node=node)
+        if cpu_sensors:
+            for i, t in enumerate(n.get("cpu_temps") or []):
+                e.add("nvcc_cpu_sensor_temp_celsius", t, node=node, sensor=i)
+
+        for g in n.get("gpus") or []:
+            tags = {"node": node, "gpu": g.get("index"), "name": g.get("name")}
+            e.add("nvcc_gpu_temp_celsius", g.get("temp"), **tags)
+            e.add("nvcc_gpu_power_watts", g.get("power"), **tags)
+            e.add("nvcc_gpu_power_limit_watts", g.get("power_limit"), **tags)
+            util = g.get("util")
+            e.add("nvcc_gpu_utilization_ratio", None if util is None else util / 100.0, **tags)
+            for field, metric in (("mem_used_mb", "nvcc_gpu_memory_used_bytes"),
+                                  ("mem_total_mb", "nvcc_gpu_memory_total_bytes")):
+                mb = g.get(field)
+                e.add(metric, None if mb is None else mb * MB, **tags)
+            fan = g.get("fan")
+            e.add("nvcc_gpu_fan_ratio", None if fan is None else fan / 100.0, **tags)
+            for field, kind in (("gr_clock", "graphics"), ("mem_clock", "memory")):
+                mhz = g.get(field)
+                e.add("nvcc_gpu_clock_hertz", None if mhz is None else mhz * 1e6,
+                      kind=kind, **tags)
+
+    e.family("nvcc_model_up", "gauge", "Model endpoint answered its last scrape.")
+    e.family("nvcc_model_decode_tokens_per_second", "gauge", "Output token rate.")
+    e.family("nvcc_model_prefill_tokens_per_second", "gauge", "Input token rate.")
+    e.family("nvcc_model_ttft_seconds", "gauge", "Time to first token.")
+    e.family("nvcc_model_kv_cache_usage_ratio", "gauge", "KV cache occupancy, 0-1.")
+    e.family("nvcc_model_requests", "gauge", "Requests by state.")
+    e.family("nvcc_model_tokens_total", "counter",
+             "Tokens served since this dashboard process started.")
+    e.family("nvcc_model_tokens_lifetime_total", "counter",
+             "Tokens served since tracking began, banked across restarts.")
+
+    for m in models:
+        name = m.get("model") or m.get("label")
+        tags = {"model": name, "engine": m.get("engine"), "node": m.get("node")}
+        e.add("nvcc_model_up", 1 if m.get("reachable") else 0, **tags)
+        e.add("nvcc_model_decode_tokens_per_second", m.get("decode_tps"), **tags)
+        e.add("nvcc_model_prefill_tokens_per_second", m.get("prefill_tps"), **tags)
+        ttft = m.get("ttft_ms")
+        e.add("nvcc_model_ttft_seconds", None if ttft is None else ttft / 1000.0, **tags)
+        kv = m.get("kv_pct")
+        e.add("nvcc_model_kv_cache_usage_ratio", None if kv is None else kv / 100.0, **tags)
+        e.add("nvcc_model_requests", m.get("running"), state="running", **tags)
+        e.add("nvcc_model_requests", m.get("waiting"), state="waiting", **tags)
+
+        sess = session_tokens_for(m["key"])
+        if sess:
+            e.add("nvcc_model_tokens_total", sess.get("input"), direction="input", **tags)
+            e.add("nvcc_model_tokens_total", sess.get("output"), direction="output", **tags)
+
+    # The banked store is keyed by model and outlives any one engine, so it is
+    # deliberately NOT tagged with engine - moving a model from Ollama to vLLM
+    # would otherwise split its lifetime total into two series.
+    for rec in (tokens_snapshot().get("models") or []):
+        tags = {"model": rec.get("label"), "node": rec.get("node")}
+        e.add("nvcc_model_tokens_lifetime_total", rec.get("total_prompt"),
+              direction="input", **tags)
+        e.add("nvcc_model_tokens_lifetime_total", rec.get("total_gen"),
+              direction="output", **tags)
+
+    return e.render()
+
+
+# ----------------------------------------------------------------------------
 # HTTP
 # ----------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
@@ -929,6 +1177,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/api/tokens"):
             self._send(200, json.dumps(tokens_snapshot()), "application/json")
+            return
+        if self.path.split("?")[0] == "/metrics":
+            srv = CFG["server"]
+            if not srv.get("metrics_export", True):
+                self._send(404, "metrics export disabled\n", "text/plain")
+                return
+            body = render_exposition(cpu_sensors=srv.get("metrics_cpu_sensors", False))
+            self._send(200, body, "text/plain; version=0.0.4; charset=utf-8")
             return
         if self.path == "/healthz":
             self._send(200, "ok", "text/plain")
