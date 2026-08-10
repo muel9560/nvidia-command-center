@@ -58,6 +58,16 @@ services:
       # becomes its own vhost with its own cert. `${VAR:+, $VAR}` expands to
       # nothing when the alias list is unset.
       caddy: ${DOMAIN:?DOMAIN must be set in .env}${DOMAIN_ALIASES:+, ${DOMAIN_ALIASES}}
+      # /metrics is fleet topology - node names, GPU models, which models get
+      # traffic - so it does not go out over the public vhost. The rest of the
+      # site stays open. Caddy orders `respond` ahead of `reverse_proxy` by
+      # default, so the 403 wins with no explicit ordering needed.
+      # This only guards the Caddy path: a scraper on the box uses the published
+      # 127.0.0.1:${HOST_PORT} port, or the caddy network directly, and never
+      # passes through here.
+      caddy.@metrics_public.path: "/metrics*"
+      caddy.@metrics_public.not.remote_ip: "${METRICS_ALLOW_FROM:-private_ranges}"
+      caddy.respond: "@metrics_public 403"
       caddy.reverse_proxy: "{{upstreams ${APP_PORT:-8890}}}"
       caddy.encode: zstd gzip
       # The dashboard polls /api/metrics on a short cadence; a slow node can
@@ -102,6 +112,10 @@ services:
         max-file: "${LOG_MAX_FILE:-5}"
     labels:
       caddy: ${DOMAIN:?DOMAIN must be set in .env}${DOMAIN_ALIASES:+, ${DOMAIN_ALIASES}}
+      # Same /metrics guard as prod - see the comment on that service.
+      caddy.@metrics_public.path: "/metrics*"
+      caddy.@metrics_public.not.remote_ip: "${METRICS_ALLOW_FROM:-private_ranges}"
+      caddy.respond: "@metrics_public 403"
       caddy.reverse_proxy: "{{upstreams ${APP_PORT:-8890}}}"
       caddy.encode: zstd gzip
       caddy.reverse_proxy.transport: "http"

@@ -53,6 +53,18 @@ DEFAULTS = {
         # Works for every configured model with no extra config. Set false to skip.
         "token_tracking": True,
         "token_store": "data/token_usage.json",
+        # Prometheus exposition on /metrics for a scraper (Telegraf, Prometheus,
+        # Grafana Alloy) to pull into long-term storage. Read-only like the rest
+        # of the app - nothing is pushed anywhere.
+        "metrics_export": True,
+        # One series per hwmon sensor per node, on top of the headline cpu_temp.
+        # Off by default: a DGX Spark exposes seven, which would outnumber every
+        # other series that node produces.
+        "metrics_cpu_sensors": False,
+        # Export a series for every model a PROXY has served, not just the ones
+        # with a configured card. Set false to export only the cards, accepting
+        # that a model nobody carded never gets a history.
+        "metrics_discover_models": True,
     },
     "ssh": {
         "default_key": "~/.ssh/id_ed25519",
@@ -495,9 +507,16 @@ def _prom_parse_labeled(text):
 
 
 def _sum_series(series, name, model=None):
-    """Sum every series of `name`, keeping only those whose `model` label matches
-    when `model` is given. Returns None when the metric is absent entirely, so a
-    caller can tell "never observed" apart from a real zero.
+    """Sum every series of `name`, keeping only those matching `model` when it is
+    given. Returns None when nothing matched, so a caller can tell "never
+    observed" apart from a real zero.
+
+    A proxy labels a counter with BOTH the backend model and the name the caller
+    asked for, and they are not always the same string - LiteLLM routes the alias
+    "qwen2.5-vl:7b" to the backend "qwen2.5vl:7b" and labels model= with the
+    latter. Matching either means a config can name a model whichever way its
+    author thinks of it. Note the two are different questions: the backend name
+    collapses every alias into one series, the requested name keeps them apart.
 
     prometheus_client suffixes Counters with _total; try that first."""
     rows = series.get(name + "_total")
@@ -508,7 +527,8 @@ def _sum_series(series, name, model=None):
     hit = False
     total = 0.0
     for labels, v in rows:
-        if model is not None and labels.get("model") != model:
+        if model is not None and model not in (labels.get("model"),
+                                               labels.get("requested_model")):
             continue
         total += v
         hit = True
@@ -657,6 +677,167 @@ def tokens_snapshot():
     }
 
 
+# Tokens counted since THIS process started. The banked store in _tokens survives
+# restarts on purpose, which makes it the wrong series to hand a rate() query -
+# a counter that never resets hides the restart instead of marking it. So keep a
+# plain in-memory counter alongside it, exported as nvcc_model_tokens_total, and
+# let the persistent one be nvcc_model_tokens_lifetime_total. Lives independently
+# of token_tracking: the exporter should work with the JSON store turned off.
+_session_tokens = {}   # model key -> {input, output, last_input, last_output}
+_session_lock = threading.Lock()
+
+
+def _count_session_tokens(m, prompt_tok, gen_tok):
+    """Accumulate this process's own view of tokens served. Same reset rule as
+    the banked store: a counter that went backwards means the inference server
+    restarted, so the new reading IS the delta."""
+    with _session_lock:
+        rec = _session_tokens.setdefault(m["key"], {})
+        # Whether we had already seen this model answer BEFORE this poll. It
+        # decides what a first-ever counter value means, below.
+        polled_before = rec.get("polled", False)
+        rec["polled"] = True
+        for cur, f_tot, f_last in ((prompt_tok, "input", "last_input"),
+                                   (gen_tok, "output", "last_output")):
+            if cur is None:
+                continue
+            last = rec.get(f_last)
+            if last is not None:
+                delta = cur - last if cur >= last else cur
+            elif polled_before:
+                # We have been watching this model and the counter did not exist
+                # until now - a proxy only creates a series once a model is first
+                # called, so it started at zero and all of it is ours to count.
+                delta = cur
+            else:
+                # First poll of our life. Whatever the counter already held was
+                # served before we started watching, so it is not ours.
+                delta = 0.0
+            rec[f_tot] = rec.get(f_tot, 0.0) + delta
+            rec[f_last] = cur
+
+
+def session_tokens_for(key):
+    """Copy of one model's session counters, or None if it has never reported."""
+    with _session_lock:
+        rec = _session_tokens.get(key)
+        return dict(rec) if rec else None
+
+
+# ----------------------------------------------------------------------------
+# Proxy model discovery
+# ----------------------------------------------------------------------------
+# A proxy reports every model it has served, which is a superset of the models
+# anyone bothered to configure a card for. Cards are curated for the UI - a
+# handful you want on screen - but for trending you want the whole set, showing
+# up on its own the first time a model is used. So the exporter takes its
+# per-model series from here rather than from the card list.
+#
+# Keyed by ENDPOINT, not by card: several cards usually point at one proxy, and
+# emitting once per card would put duplicate label sets in the exposition, which
+# is malformed. Each scrape REPLACES its endpoint's entry, so a model whose
+# series disappears upstream stops being exported instead of freezing forever.
+#
+# Grouped by the `model` label, i.e. the backend model. Aliases routed to the
+# same backend collapse into one series - the question being answered is "how
+# much work did this model do". Grouping by requested_model instead would answer
+# "which API name do callers use", but then summing the two label sets together
+# would double count, which is the trap the card list already has.
+_discovered = {}        # endpoint -> {model name: {...}}
+_discovered_prev = {}   # (endpoint, model) -> (ts, input, output, ttft_sum, ttft_cnt)
+_discovered_lock = threading.Lock()
+
+
+def _rows(lp, name):
+    """Samples for a metric, tolerating prometheus_client's _total on counters."""
+    return lp.get(name + "_total") or lp.get(name) or []
+
+
+def _discover_proxy_models(endpoint, lp):
+    """Fold a proxy's labelled counters into one record per backend model, with
+    rates derived the same way the per-card path derives them.
+
+    Discovered models carry NO node label. A proxy's metrics say nothing about
+    which host served a request - it can front several - and every card pointing
+    at one endpoint writes this same entry, so borrowing the polling card's node
+    would make the label flap between renders as different cards win the race.
+    A flapping label is not a mislabel, it is two series where there should be
+    one."""
+    now = time.time()
+    # Whether we have scraped THIS ENDPOINT before, read before the overwrite
+    # below. It is the endpoint, not the model, that tells us what a model's
+    # first counter value means: a proxy has no series for a model until it is
+    # first called, so a model appearing on an endpoint we were already watching
+    # started from zero on our watch and all of it is ours to count.
+    with _discovered_lock:
+        endpoint_seen = endpoint in _discovered
+    per = {}
+    for metric, field in (("litellm_input_tokens_metric", "input"),
+                          ("litellm_output_tokens_metric", "output"),
+                          ("litellm_llm_api_time_to_first_token_metric_sum", "ttft_sum"),
+                          ("litellm_llm_api_time_to_first_token_metric_count", "ttft_cnt")):
+        for labels, v in _rows(lp, metric):
+            name = labels.get("model")
+            if not name:
+                continue
+            rec = per.setdefault(name, {})
+            rec[field] = rec.get(field, 0.0) + v
+
+    out = {}
+    for name, cur in per.items():
+        inp, gen = cur.get("input"), cur.get("output")
+        ts, tc = cur.get("ttft_sum"), cur.get("ttft_cnt")
+
+        # Bank into the same stores the cards use, under a key that cannot
+        # collide with a card key, so a discovered model gets the persistent
+        # lifetime total and the session counter for free.
+        synthetic = {"key": "proxy:%s:%s" % (endpoint, name), "label": name,
+                     "node": None, "node_name": None, "gpus": None}
+        bank_tokens(synthetic, inp, gen)
+        if endpoint_seen:
+            # Mark it as already watched so its first reading counts in full
+            # rather than being written off as history that predates us.
+            with _session_lock:
+                _session_tokens.setdefault(synthetic["key"], {}).setdefault("polled", True)
+        _count_session_tokens(synthetic, inp, gen)
+
+        rec = {"model": name, "key": synthetic["key"],
+               "decode_tps": None, "prefill_tps": None, "ttft_ms": None}
+        prev = _discovered_prev.get((endpoint, name))
+        if prev and inp is not None and gen is not None:
+            dt = now - prev[0]
+            if dt > 0:
+                if prev[2] is not None and gen >= prev[2]:
+                    rec["decode_tps"] = round((gen - prev[2]) / dt, 1)
+                if prev[1] is not None and inp >= prev[1]:
+                    rec["prefill_tps"] = round((inp - prev[1]) / dt, 1)
+                if ts is not None and tc is not None and prev[4] is not None:
+                    d_cnt, d_sum = tc - prev[4], ts - prev[3]
+                    if d_cnt > 0 and d_sum >= 0:
+                        rec["ttft_ms"] = round(d_sum / d_cnt * 1000.0, 1)
+        _discovered_prev[(endpoint, name)] = (now, inp, gen, ts, tc)
+
+        if rec["decode_tps"] is None:
+            rec["decode_tps"] = 0.0
+        if rec["prefill_tps"] is None:
+            rec["prefill_tps"] = 0.0
+        # Lifetime average as a fallback until a window exists. It is a poor
+        # proxy for current latency - one cold model load can hold it up for
+        # hours - but it beats a gap on a model that is genuinely serving.
+        if rec["ttft_ms"] is None and ts is not None and tc:
+            rec["ttft_ms"] = round(ts / tc * 1000.0, 1)
+        out[name] = rec
+
+    with _discovered_lock:
+        _discovered[endpoint] = out
+
+
+def discovered_models():
+    """Flat list of every model seen across every proxy, newest scrape wins."""
+    with _discovered_lock:
+        return [dict(r) for models in _discovered.values() for r in models.values()]
+
+
 def poll_model(m):
     """Scrape one model server's /metrics + /v1/models. Computes decode/prefill
     tok/s as deltas between polls. Handles vLLM, llama.cpp and LiteLLM metrics."""
@@ -718,6 +899,7 @@ def poll_model(m):
         res["engine"] = "LiteLLM"
         lp = _prom_parse_labeled(body)
         want = m.get("model")
+        _discover_proxy_models(m["endpoint"], lp)
         prompt_tok = _sum_series(lp, "litellm_input_tokens_metric", want)
         gen_tok = _sum_series(lp, "litellm_output_tokens_metric", want)
         ttft_sum = _sum_series(lp, "litellm_llm_api_time_to_first_token_metric_sum", want)
@@ -735,6 +917,7 @@ def poll_model(m):
     # bank cumulative token counters into the persistent tracker (survives the
     # inference server restarting, which zeroes these counters)
     bank_tokens(m, prompt_tok, gen_tok)
+    _count_session_tokens(m, prompt_tok, gen_tok)
 
     # rate computation from the delta vs the previous poll
     prev = _model_prev.get(m["key"])
@@ -903,6 +1086,224 @@ def snapshot():
 
 
 # ----------------------------------------------------------------------------
+# Prometheus exporter (/metrics)
+# ----------------------------------------------------------------------------
+# Same read-only contract as the rest of the file: this renders whatever is
+# already in STATE, scrapes nothing of its own, and holds no connection to
+# anything downstream. Shipping the numbers to Influx/Prometheus is the
+# scraper's job, which keeps retries, buffering and credentials out of here.
+#
+# Conventions: base units only (celsius, watts, bytes, hertz, seconds, ratio),
+# and a reading of None emits NO sample rather than a zero - a DGX Spark reports
+# [N/A] for five of the nine GPU fields, and exporting those as 0 would invent a
+# 0 W power limit and a GPU that never spins its fan.
+MB = 1024 * 1024
+
+
+def _esc(v):
+    """Escape a Prometheus label value."""
+    return (str(v).replace("\\", r"\\").replace('"', r"\"").replace("\n", r"\n"))
+
+
+def _fmt(v):
+    """Render a number for the exposition format without scientific notation at
+    the sizes we deal in, and without a trailing .0 on whole numbers.
+
+    %.15g rather than repr(): repr gives the shortest round-tripping form, which
+    for 3629.1/1000 is the honest but unreadable 3.6290999999999998. 15 digits
+    keeps sub-second precision on unix timestamps and stays clear of the
+    exponent form until 1e15, well past any byte count we emit."""
+    f = float(v)
+    return str(int(f)) if f.is_integer() and abs(f) < 1e15 else "%.15g" % f
+
+
+class _Exposition:
+    """Collects samples grouped by family so each HELP/TYPE is emitted once."""
+
+    def __init__(self):
+        self._order = []
+        self._meta = {}
+        self._samples = {}
+
+    def family(self, metric, mtype, help_text):
+        if metric not in self._samples:
+            self._order.append(metric)
+            self._meta[metric] = (mtype, help_text)
+            self._samples[metric] = []
+        return metric
+
+    # `metric`/`value` rather than `name`/`v`: "name" is itself a label we emit
+    # (the GPU model), and it would collide with **labels.
+    def add(self, metric, value, **labels):
+        """No-op when value is None - see the note about [N/A] readings above."""
+        if value is None:
+            return
+        pairs = ",".join('%s="%s"' % (k, _esc(v)) for k, v in sorted(labels.items())
+                         if v is not None)
+        self._samples[metric].append(
+            "%s{%s} %s" % (metric, pairs, _fmt(value)) if pairs
+            else "%s %s" % (metric, _fmt(value)))
+
+    def render(self):
+        out = []
+        for name in self._order:
+            rows = self._samples[name]
+            if not rows:
+                continue          # a family nothing reported is left out entirely
+            mtype, help_text = self._meta[name]
+            out.append("# HELP %s %s" % (name, help_text))
+            out.append("# TYPE %s %s" % (name, mtype))
+            out.extend(rows)
+        return "\n".join(out) + "\n"
+
+
+def render_exposition(cpu_sensors=False, discover=True):
+    """Build the /metrics body from the current STATE.
+
+    cpu_sensors adds one series per hwmon reading per node. Off by default: dgx01
+    alone exposes seven, which would be more than half of that node's series, and
+    nvcc_cpu_temp_celsius already carries the first of them.
+
+    discover takes the per-model series for proxy endpoints from every model the
+    proxy has served rather than from the configured cards. On by default: a card
+    list is curated for the UI, and a model nobody made a card for is exactly the
+    one whose history you will wish you had."""
+    e = _Exposition()
+    with _lock:
+        nodes = [dict(v) for v in STATE["nodes"].values()]
+        models = [dict(v) for v in STATE["models"].values()]
+
+    e.family("nvcc_up", "gauge", "Dashboard is running and rendering metrics.")
+    e.family("nvcc_nodes_total", "gauge", "Configured nodes.")
+    e.family("nvcc_gpus_total", "gauge", "GPUs seen across all reachable nodes.")
+    e.family("nvcc_models_total", "gauge", "Configured model endpoints.")
+    e.add("nvcc_up", 1)
+    e.add("nvcc_nodes_total", len(nodes))
+    e.add("nvcc_gpus_total", sum(len(n.get("gpus") or []) for n in nodes))
+    e.add("nvcc_models_total", len(models))
+
+    e.family("nvcc_node_up", "gauge", "Node answered its last SSH poll.")
+    e.family("nvcc_node_scrape_timestamp_seconds", "gauge",
+             "Unix time of the last completed node poll.")
+    e.family("nvcc_cpu_temp_celsius", "gauge", "Headline CPU temperature.")
+    e.family("nvcc_memory_used_bytes", "gauge", "System memory in use.")
+    e.family("nvcc_memory_total_bytes", "gauge", "Total system memory.")
+    if cpu_sensors:
+        e.family("nvcc_cpu_sensor_temp_celsius", "gauge",
+                 "Individual CPU thermal sensor readings.")
+
+    e.family("nvcc_gpu_temp_celsius", "gauge", "GPU core temperature.")
+    e.family("nvcc_gpu_power_watts", "gauge", "GPU power draw.")
+    e.family("nvcc_gpu_power_limit_watts", "gauge", "GPU power cap.")
+    e.family("nvcc_gpu_utilization_ratio", "gauge", "GPU utilization, 0-1.")
+    e.family("nvcc_gpu_memory_used_bytes", "gauge", "GPU memory in use.")
+    e.family("nvcc_gpu_memory_total_bytes", "gauge", "Total GPU memory.")
+    e.family("nvcc_gpu_fan_ratio", "gauge", "GPU fan speed, 0-1.")
+    e.family("nvcc_gpu_clock_hertz", "gauge", "GPU clock frequency.")
+
+    for n in nodes:
+        node = n.get("name") or n.get("key")
+        e.add("nvcc_node_up", 1 if n.get("reachable") else 0, node=node)
+        e.add("nvcc_node_scrape_timestamp_seconds", n.get("ts"), node=node)
+        e.add("nvcc_cpu_temp_celsius", n.get("cpu_temp"), node=node)
+        for field, metric in (("mem_used_mb", "nvcc_memory_used_bytes"),
+                              ("mem_total_mb", "nvcc_memory_total_bytes")):
+            mb = n.get(field)
+            e.add(metric, None if mb is None else mb * MB, node=node)
+        if cpu_sensors:
+            for i, t in enumerate(n.get("cpu_temps") or []):
+                e.add("nvcc_cpu_sensor_temp_celsius", t, node=node, sensor=i)
+
+        for g in n.get("gpus") or []:
+            tags = {"node": node, "gpu": g.get("index"), "name": g.get("name")}
+            e.add("nvcc_gpu_temp_celsius", g.get("temp"), **tags)
+            e.add("nvcc_gpu_power_watts", g.get("power"), **tags)
+            e.add("nvcc_gpu_power_limit_watts", g.get("power_limit"), **tags)
+            util = g.get("util")
+            e.add("nvcc_gpu_utilization_ratio", None if util is None else util / 100.0, **tags)
+            for field, metric in (("mem_used_mb", "nvcc_gpu_memory_used_bytes"),
+                                  ("mem_total_mb", "nvcc_gpu_memory_total_bytes")):
+                mb = g.get(field)
+                e.add(metric, None if mb is None else mb * MB, **tags)
+            fan = g.get("fan")
+            e.add("nvcc_gpu_fan_ratio", None if fan is None else fan / 100.0, **tags)
+            for field, kind in (("gr_clock", "graphics"), ("mem_clock", "memory")):
+                mhz = g.get(field)
+                e.add("nvcc_gpu_clock_hertz", None if mhz is None else mhz * 1e6,
+                      kind=kind, **tags)
+
+    e.family("nvcc_model_up", "gauge", "Model endpoint answered its last scrape.")
+    e.family("nvcc_model_decode_tokens_per_second", "gauge", "Output token rate.")
+    e.family("nvcc_model_prefill_tokens_per_second", "gauge", "Input token rate.")
+    e.family("nvcc_model_ttft_seconds", "gauge", "Time to first token.")
+    e.family("nvcc_model_kv_cache_usage_ratio", "gauge", "KV cache occupancy, 0-1.")
+    e.family("nvcc_model_requests", "gauge", "Requests by state.")
+    e.family("nvcc_model_tokens_total", "counter",
+             "Tokens served since this dashboard process started.")
+    e.family("nvcc_model_tokens_lifetime_total", "counter",
+             "Tokens served since tracking began, banked across restarts.")
+
+    # A proxy card's per-model numbers come from discovery instead, keyed by the
+    # backend model rather than by whatever the card was named. Emitting both
+    # would repeat label sets and double any sum across `model`. The card still
+    # reports its own reachability - that is about the endpoint, not the model.
+    proxy_keys = set()
+    for m in models:
+        name = m.get("model") or m.get("label")
+        tags = {"model": name, "engine": m.get("engine"), "node": m.get("node")}
+        e.add("nvcc_model_up", 1 if m.get("reachable") else 0, **tags)
+        if m.get("engine") == "LiteLLM":
+            proxy_keys.add(m["key"])
+            continue
+
+        e.add("nvcc_model_decode_tokens_per_second", m.get("decode_tps"), **tags)
+        e.add("nvcc_model_prefill_tokens_per_second", m.get("prefill_tps"), **tags)
+        ttft = m.get("ttft_ms")
+        e.add("nvcc_model_ttft_seconds", None if ttft is None else ttft / 1000.0, **tags)
+        kv = m.get("kv_pct")
+        e.add("nvcc_model_kv_cache_usage_ratio", None if kv is None else kv / 100.0, **tags)
+        e.add("nvcc_model_requests", m.get("running"), state="running", **tags)
+        e.add("nvcc_model_requests", m.get("waiting"), state="waiting", **tags)
+
+        sess = session_tokens_for(m["key"])
+        if sess:
+            e.add("nvcc_model_tokens_total", sess.get("input"), direction="input", **tags)
+            e.add("nvcc_model_tokens_total", sess.get("output"), direction="output", **tags)
+
+    discovered = discovered_models() if discover else []
+    for d in discovered:
+        tags = {"model": d["model"], "engine": "LiteLLM"}
+        e.add("nvcc_model_decode_tokens_per_second", d.get("decode_tps"), **tags)
+        e.add("nvcc_model_prefill_tokens_per_second", d.get("prefill_tps"), **tags)
+        ttft = d.get("ttft_ms")
+        e.add("nvcc_model_ttft_seconds", None if ttft is None else ttft / 1000.0, **tags)
+        sess = session_tokens_for(d["key"])
+        if sess:
+            e.add("nvcc_model_tokens_total", sess.get("input"), direction="input", **tags)
+            e.add("nvcc_model_tokens_total", sess.get("output"), direction="output", **tags)
+
+    # The banked store is keyed by model and outlives any one engine, so it is
+    # deliberately NOT tagged with engine - moving a model from Ollama to vLLM
+    # would otherwise split its lifetime total into two series.
+    #
+    # Proxy CARD records are skipped for the same reason their live series are:
+    # discovery already banks one record per backend model, and a card sitting on
+    # the same traffic would be counted twice by any sum over `model`.
+    discovered_keys = {d["key"] for d in discovered}
+    for rec in (tokens_snapshot().get("models") or []):
+        key = rec.get("key")
+        if key in proxy_keys or (key not in discovered_keys and key.startswith("proxy:")):
+            continue
+        tags = {"model": rec.get("label"), "node": rec.get("node")}
+        e.add("nvcc_model_tokens_lifetime_total", rec.get("total_prompt"),
+              direction="input", **tags)
+        e.add("nvcc_model_tokens_lifetime_total", rec.get("total_gen"),
+              direction="output", **tags)
+
+    return e.render()
+
+
+# ----------------------------------------------------------------------------
 # HTTP
 # ----------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
@@ -929,6 +1330,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/api/tokens"):
             self._send(200, json.dumps(tokens_snapshot()), "application/json")
+            return
+        if self.path.split("?")[0] == "/metrics":
+            srv = CFG["server"]
+            if not srv.get("metrics_export", True):
+                self._send(404, "metrics export disabled\n", "text/plain")
+                return
+            body = render_exposition(
+                cpu_sensors=srv.get("metrics_cpu_sensors", False),
+                discover=srv.get("metrics_discover_models", True))
+            self._send(200, body, "text/plain; version=0.0.4; charset=utf-8")
             return
         if self.path == "/healthz":
             self._send(200, "ok", "text/plain")
