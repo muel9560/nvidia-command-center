@@ -175,9 +175,19 @@ Two token counters, answering different questions:
   restarts of both the dashboard and the inference server. Use it for totals. It
   carries no `engine` label, so moving a model between engines doesn't split it.
 
-Caveat: series are emitted per **configured model card**, so a model that has no
-card does not trend. If you also run an unfiltered "all models" card, do not sum
-across the `model` label — the aggregate and the per-model cards overlap.
+For a proxy endpoint, per-model series come from **every model the proxy has
+served**, not from the configured cards (`server.metrics_discover_models`,
+default `true`). Cards are curated for the UI; the model nobody made a card for
+is exactly the one whose history you'll wish you had. A model appears the first
+time it is called, with no config change, and stops being exported if its series
+disappears upstream.
+
+Discovered series are keyed on the **backend** model, so aliases routed to one
+backend collapse into a single series, and they carry **no `node` label** — a
+proxy can front several hosts and its metrics don't say which one served a
+request. The card still reports `nvcc_model_up`, which is about the endpoint.
+Because a card and discovery never emit the same label set, summing across
+`model` gives the real total rather than double.
 
 ## License
 

@@ -61,6 +61,10 @@ DEFAULTS = {
         # Off by default: a DGX Spark exposes seven, which would outnumber every
         # other series that node produces.
         "metrics_cpu_sensors": False,
+        # Export a series for every model a PROXY has served, not just the ones
+        # with a configured card. Set false to export only the cards, accepting
+        # that a model nobody carded never gets a history.
+        "metrics_discover_models": True,
     },
     "ssh": {
         "default_key": "~/.ssh/id_ed25519",
@@ -720,6 +724,120 @@ def session_tokens_for(key):
         return dict(rec) if rec else None
 
 
+# ----------------------------------------------------------------------------
+# Proxy model discovery
+# ----------------------------------------------------------------------------
+# A proxy reports every model it has served, which is a superset of the models
+# anyone bothered to configure a card for. Cards are curated for the UI - a
+# handful you want on screen - but for trending you want the whole set, showing
+# up on its own the first time a model is used. So the exporter takes its
+# per-model series from here rather than from the card list.
+#
+# Keyed by ENDPOINT, not by card: several cards usually point at one proxy, and
+# emitting once per card would put duplicate label sets in the exposition, which
+# is malformed. Each scrape REPLACES its endpoint's entry, so a model whose
+# series disappears upstream stops being exported instead of freezing forever.
+#
+# Grouped by the `model` label, i.e. the backend model. Aliases routed to the
+# same backend collapse into one series - the question being answered is "how
+# much work did this model do". Grouping by requested_model instead would answer
+# "which API name do callers use", but then summing the two label sets together
+# would double count, which is the trap the card list already has.
+_discovered = {}        # endpoint -> {model name: {...}}
+_discovered_prev = {}   # (endpoint, model) -> (ts, input, output, ttft_sum, ttft_cnt)
+_discovered_lock = threading.Lock()
+
+
+def _rows(lp, name):
+    """Samples for a metric, tolerating prometheus_client's _total on counters."""
+    return lp.get(name + "_total") or lp.get(name) or []
+
+
+def _discover_proxy_models(endpoint, lp):
+    """Fold a proxy's labelled counters into one record per backend model, with
+    rates derived the same way the per-card path derives them.
+
+    Discovered models carry NO node label. A proxy's metrics say nothing about
+    which host served a request - it can front several - and every card pointing
+    at one endpoint writes this same entry, so borrowing the polling card's node
+    would make the label flap between renders as different cards win the race.
+    A flapping label is not a mislabel, it is two series where there should be
+    one."""
+    now = time.time()
+    # Whether we have scraped THIS ENDPOINT before, read before the overwrite
+    # below. It is the endpoint, not the model, that tells us what a model's
+    # first counter value means: a proxy has no series for a model until it is
+    # first called, so a model appearing on an endpoint we were already watching
+    # started from zero on our watch and all of it is ours to count.
+    with _discovered_lock:
+        endpoint_seen = endpoint in _discovered
+    per = {}
+    for metric, field in (("litellm_input_tokens_metric", "input"),
+                          ("litellm_output_tokens_metric", "output"),
+                          ("litellm_llm_api_time_to_first_token_metric_sum", "ttft_sum"),
+                          ("litellm_llm_api_time_to_first_token_metric_count", "ttft_cnt")):
+        for labels, v in _rows(lp, metric):
+            name = labels.get("model")
+            if not name:
+                continue
+            rec = per.setdefault(name, {})
+            rec[field] = rec.get(field, 0.0) + v
+
+    out = {}
+    for name, cur in per.items():
+        inp, gen = cur.get("input"), cur.get("output")
+        ts, tc = cur.get("ttft_sum"), cur.get("ttft_cnt")
+
+        # Bank into the same stores the cards use, under a key that cannot
+        # collide with a card key, so a discovered model gets the persistent
+        # lifetime total and the session counter for free.
+        synthetic = {"key": "proxy:%s:%s" % (endpoint, name), "label": name,
+                     "node": None, "node_name": None, "gpus": None}
+        bank_tokens(synthetic, inp, gen)
+        if endpoint_seen:
+            # Mark it as already watched so its first reading counts in full
+            # rather than being written off as history that predates us.
+            with _session_lock:
+                _session_tokens.setdefault(synthetic["key"], {}).setdefault("polled", True)
+        _count_session_tokens(synthetic, inp, gen)
+
+        rec = {"model": name, "key": synthetic["key"],
+               "decode_tps": None, "prefill_tps": None, "ttft_ms": None}
+        prev = _discovered_prev.get((endpoint, name))
+        if prev and inp is not None and gen is not None:
+            dt = now - prev[0]
+            if dt > 0:
+                if prev[2] is not None and gen >= prev[2]:
+                    rec["decode_tps"] = round((gen - prev[2]) / dt, 1)
+                if prev[1] is not None and inp >= prev[1]:
+                    rec["prefill_tps"] = round((inp - prev[1]) / dt, 1)
+                if ts is not None and tc is not None and prev[4] is not None:
+                    d_cnt, d_sum = tc - prev[4], ts - prev[3]
+                    if d_cnt > 0 and d_sum >= 0:
+                        rec["ttft_ms"] = round(d_sum / d_cnt * 1000.0, 1)
+        _discovered_prev[(endpoint, name)] = (now, inp, gen, ts, tc)
+
+        if rec["decode_tps"] is None:
+            rec["decode_tps"] = 0.0
+        if rec["prefill_tps"] is None:
+            rec["prefill_tps"] = 0.0
+        # Lifetime average as a fallback until a window exists. It is a poor
+        # proxy for current latency - one cold model load can hold it up for
+        # hours - but it beats a gap on a model that is genuinely serving.
+        if rec["ttft_ms"] is None and ts is not None and tc:
+            rec["ttft_ms"] = round(ts / tc * 1000.0, 1)
+        out[name] = rec
+
+    with _discovered_lock:
+        _discovered[endpoint] = out
+
+
+def discovered_models():
+    """Flat list of every model seen across every proxy, newest scrape wins."""
+    with _discovered_lock:
+        return [dict(r) for models in _discovered.values() for r in models.values()]
+
+
 def poll_model(m):
     """Scrape one model server's /metrics + /v1/models. Computes decode/prefill
     tok/s as deltas between polls. Handles vLLM, llama.cpp and LiteLLM metrics."""
@@ -781,6 +899,7 @@ def poll_model(m):
         res["engine"] = "LiteLLM"
         lp = _prom_parse_labeled(body)
         want = m.get("model")
+        _discover_proxy_models(m["endpoint"], lp)
         prompt_tok = _sum_series(lp, "litellm_input_tokens_metric", want)
         gen_tok = _sum_series(lp, "litellm_output_tokens_metric", want)
         ttft_sum = _sum_series(lp, "litellm_llm_api_time_to_first_token_metric_sum", want)
@@ -1038,12 +1157,17 @@ class _Exposition:
         return "\n".join(out) + "\n"
 
 
-def render_exposition(cpu_sensors=False):
+def render_exposition(cpu_sensors=False, discover=True):
     """Build the /metrics body from the current STATE.
 
     cpu_sensors adds one series per hwmon reading per node. Off by default: dgx01
     alone exposes seven, which would be more than half of that node's series, and
-    nvcc_cpu_temp_celsius already carries the first of them."""
+    nvcc_cpu_temp_celsius already carries the first of them.
+
+    discover takes the per-model series for proxy endpoints from every model the
+    proxy has served rather than from the configured cards. On by default: a card
+    list is curated for the UI, and a model nobody made a card for is exactly the
+    one whose history you will wish you had."""
     e = _Exposition()
     with _lock:
         nodes = [dict(v) for v in STATE["nodes"].values()]
@@ -1119,10 +1243,19 @@ def render_exposition(cpu_sensors=False):
     e.family("nvcc_model_tokens_lifetime_total", "counter",
              "Tokens served since tracking began, banked across restarts.")
 
+    # A proxy card's per-model numbers come from discovery instead, keyed by the
+    # backend model rather than by whatever the card was named. Emitting both
+    # would repeat label sets and double any sum across `model`. The card still
+    # reports its own reachability - that is about the endpoint, not the model.
+    proxy_keys = set()
     for m in models:
         name = m.get("model") or m.get("label")
         tags = {"model": name, "engine": m.get("engine"), "node": m.get("node")}
         e.add("nvcc_model_up", 1 if m.get("reachable") else 0, **tags)
+        if m.get("engine") == "LiteLLM":
+            proxy_keys.add(m["key"])
+            continue
+
         e.add("nvcc_model_decode_tokens_per_second", m.get("decode_tps"), **tags)
         e.add("nvcc_model_prefill_tokens_per_second", m.get("prefill_tps"), **tags)
         ttft = m.get("ttft_ms")
@@ -1137,10 +1270,30 @@ def render_exposition(cpu_sensors=False):
             e.add("nvcc_model_tokens_total", sess.get("input"), direction="input", **tags)
             e.add("nvcc_model_tokens_total", sess.get("output"), direction="output", **tags)
 
+    discovered = discovered_models() if discover else []
+    for d in discovered:
+        tags = {"model": d["model"], "engine": "LiteLLM"}
+        e.add("nvcc_model_decode_tokens_per_second", d.get("decode_tps"), **tags)
+        e.add("nvcc_model_prefill_tokens_per_second", d.get("prefill_tps"), **tags)
+        ttft = d.get("ttft_ms")
+        e.add("nvcc_model_ttft_seconds", None if ttft is None else ttft / 1000.0, **tags)
+        sess = session_tokens_for(d["key"])
+        if sess:
+            e.add("nvcc_model_tokens_total", sess.get("input"), direction="input", **tags)
+            e.add("nvcc_model_tokens_total", sess.get("output"), direction="output", **tags)
+
     # The banked store is keyed by model and outlives any one engine, so it is
     # deliberately NOT tagged with engine - moving a model from Ollama to vLLM
     # would otherwise split its lifetime total into two series.
+    #
+    # Proxy CARD records are skipped for the same reason their live series are:
+    # discovery already banks one record per backend model, and a card sitting on
+    # the same traffic would be counted twice by any sum over `model`.
+    discovered_keys = {d["key"] for d in discovered}
     for rec in (tokens_snapshot().get("models") or []):
+        key = rec.get("key")
+        if key in proxy_keys or (key not in discovered_keys and key.startswith("proxy:")):
+            continue
         tags = {"model": rec.get("label"), "node": rec.get("node")}
         e.add("nvcc_model_tokens_lifetime_total", rec.get("total_prompt"),
               direction="input", **tags)
@@ -1183,7 +1336,9 @@ class Handler(BaseHTTPRequestHandler):
             if not srv.get("metrics_export", True):
                 self._send(404, "metrics export disabled\n", "text/plain")
                 return
-            body = render_exposition(cpu_sensors=srv.get("metrics_cpu_sensors", False))
+            body = render_exposition(
+                cpu_sensors=srv.get("metrics_cpu_sensors", False),
+                discover=srv.get("metrics_discover_models", True))
             self._send(200, body, "text/plain; version=0.0.4; charset=utf-8")
             return
         if self.path == "/healthz":
