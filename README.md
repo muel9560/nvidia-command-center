@@ -189,6 +189,13 @@ request. The card still reports `nvcc_model_up`, which is about the endpoint.
 Because a card and discovery never emit the same label set, summing across
 `model` gives the real total rather than double.
 
+### Dashboards
+
+`grafana/` ships two Flux dashboards for these metrics — fleet health (nodes,
+GPUs, temps, memory) and model serving (rates, TTFT, token totals). See
+[grafana/README.md](grafana/README.md) for import steps and for the handful of
+empty-looking panels that are correct rather than broken.
+
 ## License
 
 [MIT](LICENSE)
