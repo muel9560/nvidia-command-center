@@ -153,7 +153,19 @@ calls will show tok/s but no TTFT.
 `/metrics` serves the dashboard's own numbers in Prometheus exposition format,
 for a scraper to pull into long-term storage. Nothing is pushed: the app never
 holds a database credential, never buffers on failure, and a storage outage
-cannot affect the dashboard. `examples/telegraf.conf` is a working config.
+cannot affect the dashboard. Two working Telegraf configs ship in `examples/`:
+
+| File | Use when |
+| --- | --- |
+| `examples/telegraf.conf` | Telegraf's only job is this exporter — a container or dedicated agent |
+| `examples/telegraf.d/nvcc.conf` | The host already runs Telegraf; drop into `/etc/telegraf/telegraf.d/` |
+
+They are the same input. The drop-in omits `[agent]` and `[global_tags]` because
+Telegraf merges the directory into one config, and a second `[agent]` table logs
+`Overlapping settings in multiple agent tables are not supported` and then
+silently ignores the values. The drop-in sets its interval on the input instead,
+where it is well defined, and drops the `host` tag — on a shared agent that is
+the machine running Telegraf, not the GPU host.
 
 | Setting | Where | Default |
 | --- | --- | --- |
